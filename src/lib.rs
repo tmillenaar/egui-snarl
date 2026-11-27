@@ -71,7 +71,7 @@ pub struct Section {
     /// Bounds of the section in graph space.
     pub rect: egui::Rect,
 
-    /// Title shown above the section.
+    /// Title shown inside the section.
     pub title: String,
 
     /// Fill color of the section.

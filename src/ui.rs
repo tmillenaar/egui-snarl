@@ -927,7 +927,7 @@ impl SnarlWidget {
 }
 
 const SECTION_TITLE_HEIGHT: f32 = 20.0;
-const SECTION_TITLE_GAP: f32 = 4.0;
+const SECTION_TITLE_INSET: f32 = 8.0;
 const SECTION_TITLE_PADDING_X: f32 = 8.0;
 const SECTION_TITLE_MIN_WIDTH: f32 = 64.0;
 const SECTION_RESIZE_HANDLE_SIZE: f32 = 6.0;
@@ -1521,6 +1521,22 @@ fn draw_sections<T>(
         let title_fill = section_color_with_alpha(color, 220);
         let text_color = section_text_color(color);
         let selected = snarl_state.selected_sections().contains(&section_id);
+        let interaction_rect = if selected {
+            let select_style = style.get_select_style(ui.style());
+            let selection_rect = rect + select_style.margin;
+
+            ui.painter().rect(
+                selection_rect,
+                select_style.rounding,
+                select_style.fill,
+                select_style.stroke,
+                StrokeKind::Inside,
+            );
+
+            selection_rect
+        } else {
+            rect
+        };
 
         ui.painter().rect(
             rect,
@@ -1529,19 +1545,6 @@ fn draw_sections<T>(
             Stroke::new(1.0, border_color),
             StrokeKind::Inside,
         );
-
-        if selected {
-            let select_style = style.get_select_style(ui.style());
-            let select_rect = rect.union(title_rect) + select_style.margin;
-
-            ui.painter().rect(
-                select_rect,
-                select_style.rounding,
-                select_style.fill,
-                select_style.stroke,
-                StrokeKind::Inside,
-            );
-        }
 
         ui.painter()
             .rect_filled(title_rect, CornerRadius::same(3), title_fill);
@@ -1566,7 +1569,7 @@ fn draw_sections<T>(
         }
 
         let body_id = snarl_id.with(("snarl-section", section_id));
-        let body_response = ui.interact(rect, body_id, Sense::click_and_drag());
+        let body_response = ui.interact(interaction_rect, body_id, Sense::click_and_drag());
         let body_cursor = if body_response.dragged() {
             CursorIcon::Grabbing
         } else {
@@ -1588,7 +1591,7 @@ fn draw_sections<T>(
 
         for edge in SectionResizeEdge::ALL {
             let handle_response = ui.interact(
-                edge.hit_rect(rect, handle_size),
+                edge.hit_rect(interaction_rect, handle_size),
                 body_id.with(edge),
                 Sense::drag(),
             );
@@ -1654,9 +1657,8 @@ fn draw_sections<T>(
         }
 
         if snarl.get_section(section_id).is_some() {
-            let section_rect = rect.union(title_rect);
-            response.rects.push((section_id, section_rect));
-            response.bb = response.bb.union(section_rect);
+            response.rects.push((section_id, rect));
+            response.bb = response.bb.union(rect);
         }
     }
 
@@ -1676,13 +1678,13 @@ fn section_title_rect(ui: &Ui, section: &Section) -> Rect {
         .layout_no_wrap(section.title.clone(), font_id, Color32::WHITE)
         .size()
         .x;
-    let width = (text_width + SECTION_TITLE_PADDING_X * 2.0).max(SECTION_TITLE_MIN_WIDTH);
+    let max_width = (section.rect.width() - SECTION_TITLE_INSET * 2.0).max(1.0);
+    let width = (text_width + SECTION_TITLE_PADDING_X * 2.0)
+        .max(SECTION_TITLE_MIN_WIDTH)
+        .min(max_width);
 
     Rect::from_min_size(
-        pos2(
-            section.rect.left(),
-            section.rect.top() - SECTION_TITLE_HEIGHT - SECTION_TITLE_GAP,
-        ),
+        section.rect.min + vec2(SECTION_TITLE_INSET, SECTION_TITLE_INSET),
         vec2(width, SECTION_TITLE_HEIGHT),
     )
 }
