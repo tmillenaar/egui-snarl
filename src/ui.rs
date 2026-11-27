@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use egui::{
-    Align, Color32, CornerRadius, Frame, Id, LayerId, Layout, Margin, Modifiers, PointerButton,
-    Pos2, Rect, Scene, Sense, Shape, Stroke, StrokeKind, Style, Ui, UiBuilder, UiKind, UiStackInfo,
-    Vec2,
+    Align, Color32, CornerRadius, DragPanButtons, Frame, Id, LayerId, Layout, Margin, Modifiers,
+    PointerButton, Pos2, Rect, Scene, Sense, Shape, Stroke, StrokeKind, Style, Ui, UiBuilder,
+    UiKind, UiStackInfo, Vec2,
     collapsing_header::paint_default_icon,
     emath::{GuiRounding, TSTransform},
     epaint::Shadow,
@@ -27,7 +27,7 @@ mod wire;
 
 use self::{
     pin::AnyPin,
-    state::{NewWires, NodeState, RowHeights, SnarlState},
+    state::{NewWires, NodeState, RowHeights, SelectionMode, SnarlState},
     wire::{draw_wire, hit_wire, pick_wire_style},
 };
 
@@ -991,6 +991,7 @@ where
     let mut snarl_resp = ui.response();
     Scene::new()
         .zoom_range(min_scale..=max_scale)
+        .drag_pan_buttons(DragPanButtons::SECONDARY | DragPanButtons::MIDDLE)
         .register_pan_and_zoom(&ui, &mut snarl_resp, &mut to_global);
 
     if snarl_resp.changed() {
@@ -1030,27 +1031,44 @@ where
     let mut node_moved = None;
     let mut node_to_top = None;
 
-    // Process selection rect.
+    let select_mode = SelectionMode::from_modifiers(modifiers);
+
+    // Process selection rect. The snarl background response is always
+    // registered, and nodes/pins/wires are added after it, so they take
+    // priority over background selection.
     let mut rect_selection_ended = None;
-    if modifiers.shift || snarl_state.is_rect_selection() {
-        let select_resp = ui.interact(snarl_resp.rect, snarl_id.with("select"), Sense::drag());
-
-        if select_resp.dragged_by(PointerButton::Primary)
-            && let Some(pos) = select_resp.interact_pointer_pos()
-        {
-            if snarl_state.is_rect_selection() {
-                snarl_state.update_rect_selection(pos);
-            } else {
-                snarl_state.start_rect_selection(pos);
-            }
+    if snarl_resp.drag_started_by(PointerButton::Primary)
+        && select_mode != SelectionMode::None
+        && let Some(pos) = snarl_resp.interact_pointer_pos()
+    {
+        if select_mode == SelectionMode::Replace {
+            snarl_state.deselect_all_nodes();
         }
+        snarl_state.start_rect_selection(pos, select_mode);
+    }
 
-        if select_resp.drag_stopped_by(PointerButton::Primary) {
-            if let Some(select_rect) = snarl_state.rect_selection() {
-                rect_selection_ended = Some(select_rect);
-            }
-            snarl_state.stop_rect_selection();
+    if snarl_state.is_rect_selection()
+        && snarl_resp.dragged_by(PointerButton::Primary)
+        && let Some(pos) = snarl_resp.interact_pointer_pos()
+    {
+        snarl_state.update_rect_selection(pos);
+    }
+
+    if snarl_resp.drag_stopped_by(PointerButton::Primary) {
+        if let Some(select_rect) = snarl_state.rect_selection() {
+            let mode = snarl_state
+                .rect_selection_mode()
+                .unwrap_or(SelectionMode::None);
+            rect_selection_ended = Some((select_rect, mode));
         }
+        snarl_state.stop_rect_selection();
+    }
+
+    let background_clicked = snarl_resp.clicked_by(PointerButton::Primary);
+    let background_double_clicked = snarl_resp.double_clicked();
+
+    if background_clicked && select_mode == SelectionMode::Replace {
+        snarl_state.deselect_all_nodes();
     }
 
     let wire_frame_size = style.get_wire_frame_size(ui.style());
@@ -1192,7 +1210,7 @@ where
         viewer.disconnect(&out_pin, &in_pin, snarl);
     }
 
-    if let Some(select_rect) = rect_selection_ended {
+    if let Some((select_rect, mode)) = rect_selection_ended {
         let select_nodes = node_rects.into_iter().filter_map(|(id, rect)| {
             let select = if style.get_select_rect_contained() {
                 select_rect.contains_rect(rect)
@@ -1203,10 +1221,11 @@ where
             if select { Some(id) } else { None }
         });
 
-        if modifiers.command {
-            snarl_state.deselect_many_nodes(select_nodes);
-        } else {
-            snarl_state.select_many_nodes(!modifiers.shift, select_nodes);
+        match mode {
+            SelectionMode::Replace => snarl_state.select_many_nodes(true, select_nodes),
+            SelectionMode::Add => snarl_state.select_many_nodes(false, select_nodes),
+            SelectionMode::Remove => snarl_state.deselect_many_nodes(select_nodes),
+            SelectionMode::None => {}
         }
     }
 
@@ -1233,13 +1252,9 @@ where
     }
 
     // Do centering unless no nodes are present.
-    if style.get_centering() && snarl_resp.double_clicked() && nodes_bb.is_finite() {
+    if style.get_centering() && background_double_clicked && nodes_bb.is_finite() {
         let nodes_bb = nodes_bb.expand(100.0);
         snarl_state.look_at(nodes_bb, ui_rect, min_scale, max_scale);
-    }
-
-    if modifiers.command && snarl_resp.clicked_by(PointerButton::Primary) {
-        snarl_state.deselect_all_nodes();
     }
 
     // Wire end position will be overridden when link graph menu is opened.
@@ -1876,11 +1891,19 @@ where
         node_moved = Some((node, r.drag_delta()));
     }
 
-    if r.clicked_by(PointerButton::Primary) || r.dragged_by(PointerButton::Primary) {
-        if modifiers.shift {
-            snarl_state.select_one_node(modifiers.command, node);
-        } else if modifiers.command {
-            snarl_state.deselect_one_node(node);
+    if r.clicked_by(PointerButton::Primary) || r.drag_started_by(PointerButton::Primary) {
+        match (modifiers.shift, modifiers.command) {
+            // Unsupported combination: adding and removing at the same time.
+            (true, true) => {}
+            (true, false) => snarl_state.select_one_node(false, node),
+            (false, true) => snarl_state.deselect_one_node(node),
+            (false, false) => {
+                // Plain dragging must not change the selection. Only a
+                // completed click replaces the selection with this node.
+                if r.clicked_by(PointerButton::Primary) {
+                    snarl_state.select_one_node(true, node);
+                }
+            }
         }
     }
 

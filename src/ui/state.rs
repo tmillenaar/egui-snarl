@@ -1,6 +1,6 @@
 use ahash::HashSet;
 use egui::{
-    Context, Id, Pos2, Rect, Ui, Vec2,
+    Context, Id, Modifiers, Pos2, Rect, Ui, Vec2,
     emath::{GuiRounding, TSTransform},
     style::Spacing,
 };
@@ -150,10 +150,32 @@ pub enum NewWires {
     Out(SmallVec<[OutPinId; 4]>),
 }
 
+/// Selection operation determined by the modifier keys at the start of a
+/// gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SelectionMode {
+    Replace,
+    Add,
+    Remove,
+    None,
+}
+
+impl SelectionMode {
+    pub(crate) const fn from_modifiers(modifiers: Modifiers) -> Self {
+        match (modifiers.shift, modifiers.command) {
+            (true, true) => Self::None,
+            (true, false) => Self::Add,
+            (false, true) => Self::Remove,
+            (false, false) => Self::Replace,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RectSelect {
     origin: Pos2,
     current: Pos2,
+    mode: SelectionMode,
 }
 
 pub struct SnarlState {
@@ -559,11 +581,12 @@ impl SnarlState {
         self.selected_nodes.clear();
     }
 
-    pub const fn start_rect_selection(&mut self, pos: Pos2) {
+    pub const fn start_rect_selection(&mut self, pos: Pos2, mode: SelectionMode) {
         self.dirty |= self.rect_selection.is_none();
         self.rect_selection = Some(RectSelect {
             origin: pos,
             current: pos,
+            mode,
         });
     }
 
@@ -586,6 +609,13 @@ impl SnarlState {
     pub fn rect_selection(&self) -> Option<Rect> {
         let rect = self.rect_selection?;
         Some(Rect::from_two_pos(rect.origin, rect.current))
+    }
+
+    pub(crate) const fn rect_selection_mode(&self) -> Option<SelectionMode> {
+        match self.rect_selection {
+            Some(rect) => Some(rect.mode),
+            None => None,
+        }
     }
 }
 
