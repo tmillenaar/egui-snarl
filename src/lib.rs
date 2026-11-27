@@ -43,6 +43,63 @@ impl<T> Default for Snarl<T> {
 )]
 pub struct NodeId(pub usize);
 
+/// Section identifier.
+///
+/// This is a newtype wrapper around [`usize`] that implements
+/// necessary traits, but omits arithmetic operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
+pub struct SectionId(pub usize);
+
+/// Default fill color for sections.
+pub const DEFAULT_SECTION_COLOR: egui::Color32 =
+    egui::Color32::from_rgba_unmultiplied_const(255, 214, 64, 40);
+
+/// Purely visual section drawn behind nodes.
+///
+/// Sections do not own nodes, participate in graph evaluation, or affect
+/// wires. They are selectable and draggable like nodes, but nodes are never
+/// moved implicitly when a section moves.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Section {
+    /// Bounds of the section in graph space.
+    pub rect: egui::Rect,
+
+    /// Title shown above the section.
+    pub title: String,
+
+    /// Fill color of the section.
+    pub color: egui::Color32,
+}
+
+impl Section {
+    /// Creates a new section with the default color.
+    #[must_use]
+    pub fn new(rect: egui::Rect, title: impl Into<String>) -> Self {
+        Section {
+            rect,
+            title: title.into(),
+            color: DEFAULT_SECTION_COLOR,
+        }
+    }
+}
+
+impl Default for Section {
+    fn default() -> Self {
+        Section {
+            rect: egui::Rect::ZERO,
+            title: "Section".to_owned(),
+            color: DEFAULT_SECTION_COLOR,
+        }
+    }
+}
+
 /// Node of the graph.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -210,6 +267,8 @@ pub struct Snarl<T> {
     // #[cfg_attr(feature = "serde", serde(with = "serde_nodes"))]
     nodes: Slab<Node<T>>,
     wires: Wires,
+    #[cfg_attr(feature = "serde", serde(default))]
+    sections: Slab<Section>,
 }
 
 impl<T> Snarl<T> {
@@ -226,6 +285,7 @@ impl<T> Snarl<T> {
         Snarl {
             nodes: Slab::new(),
             wires: Wires::new(),
+            sections: Slab::new(),
         }
     }
 
@@ -299,6 +359,62 @@ impl<T> Snarl<T> {
         let value = self.nodes.remove(idx.0).value;
         self.wires.drop_node(idx);
         value
+    }
+
+    /// Adds a visual section to the Snarl.
+    ///
+    /// The section is drawn behind nodes and wires and does not participate in
+    /// graph evaluation or connections.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use egui_snarl::Snarl;
+    /// let mut snarl = Snarl::<()>::new();
+    /// snarl.insert_section(
+    ///     egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 120.0)),
+    ///     "NDVI",
+    /// );
+    /// ```
+    pub fn insert_section(&mut self, rect: egui::Rect, title: impl Into<String>) -> SectionId {
+        SectionId(self.sections.insert(Section::new(rect, title)))
+    }
+
+    /// Removes a section from the Snarl.
+    ///
+    /// Returns the removed section, or `None` if it does not exist.
+    pub fn remove_section(&mut self, id: SectionId) -> Option<Section> {
+        self.sections.try_remove(id.0)
+    }
+
+    /// Returns a reference to a section.
+    #[must_use]
+    pub fn get_section(&self, id: SectionId) -> Option<&Section> {
+        self.sections.get(id.0)
+    }
+
+    /// Returns a mutable reference to a section.
+    pub fn get_section_mut(&mut self, id: SectionId) -> Option<&mut Section> {
+        self.sections.get_mut(id.0)
+    }
+
+    /// Iterates over sections and their identifiers in draw order.
+    pub fn sections(&self) -> impl Iterator<Item = (SectionId, &Section)> + '_ {
+        self.sections
+            .iter()
+            .map(|(id, section)| (SectionId(id), section))
+    }
+
+    /// Iterates over sections and their identifiers mutably.
+    pub fn sections_mut(&mut self) -> impl Iterator<Item = (SectionId, &mut Section)> + '_ {
+        self.sections
+            .iter_mut()
+            .map(|(id, section)| (SectionId(id), section))
+    }
+
+    /// Iterates over section identifiers in draw order.
+    pub fn section_ids(&self) -> impl Iterator<Item = SectionId> + '_ {
+        self.sections.iter().map(|(id, _)| SectionId(id))
     }
 
     /// Connects two nodes.

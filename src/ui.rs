@@ -3,9 +3,9 @@
 use std::collections::HashMap;
 
 use egui::{
-    Align, Color32, CornerRadius, DragPanButtons, Frame, Id, LayerId, Layout, Margin, Modifiers,
-    PointerButton, Pos2, Rect, Scene, Sense, Shape, Stroke, StrokeKind, Style, Ui, UiBuilder,
-    UiKind, UiStackInfo, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, DragPanButtons, Frame, Id, Key, LayerId,
+    Layout, Margin, Modifiers, PointerButton, Pos2, Rect, Scene, Sense, Shape, Stroke, StrokeKind,
+    Style, TextEdit, Ui, UiBuilder, UiKind, UiStackInfo, Vec2,
     collapsing_header::paint_default_icon,
     emath::{GuiRounding, TSTransform},
     epaint::Shadow,
@@ -16,7 +16,9 @@ use egui::{
 use egui_scale::EguiScale;
 use smallvec::SmallVec;
 
-use crate::{InPin, InPinId, Node, NodeId, OutPin, OutPinId, Snarl, ui::wire::WireId};
+use crate::{
+    InPin, InPinId, Node, NodeId, OutPin, OutPinId, Section, SectionId, Snarl, ui::wire::WireId,
+};
 
 mod background_pattern;
 mod pin;
@@ -34,7 +36,7 @@ use self::{
 pub use self::{
     background_pattern::{BackgroundPattern, Grid},
     pin::{AnyPins, PinInfo, PinShape, PinWireInfo, SnarlPin},
-    state::get_selected_nodes,
+    state::{get_selected_nodes, get_selected_sections},
     viewer::SnarlViewer,
     wire::{WireLayer, WireStyle},
 };
@@ -924,6 +926,13 @@ impl SnarlWidget {
     }
 }
 
+const SECTION_TITLE_HEIGHT: f32 = 20.0;
+const SECTION_TITLE_GAP: f32 = 4.0;
+const SECTION_TITLE_PADDING_X: f32 = 8.0;
+const SECTION_TITLE_MIN_WIDTH: f32 = 64.0;
+const SECTION_RESIZE_HANDLE_SIZE: f32 = 6.0;
+const SECTION_MIN_SIZE: Vec2 = vec2(80.0, 60.0);
+
 #[inline(never)]
 fn show_snarl<T, V>(
     snarl_id: Id,
@@ -1028,21 +1037,31 @@ where
         snarl,
     );
 
+    let sections_response = draw_sections(
+        snarl,
+        &mut ui,
+        &style,
+        &mut snarl_state,
+        snarl_id,
+        modifiers,
+        SECTION_RESIZE_HANDLE_SIZE / to_global.scaling.max(f32::EPSILON),
+    );
+
     let mut node_moved = None;
     let mut node_to_top = None;
 
     let select_mode = SelectionMode::from_modifiers(modifiers);
 
     // Process selection rect. The snarl background response is always
-    // registered, and nodes/pins/wires are added after it, so they take
-    // priority over background selection.
+    // registered, and sections/nodes/pins/wires are added after it, so they
+    // take priority over background selection.
     let mut rect_selection_ended = None;
     if snarl_resp.drag_started_by(PointerButton::Primary)
         && select_mode != SelectionMode::None
         && let Some(pos) = snarl_resp.interact_pointer_pos()
     {
         if select_mode == SelectionMode::Replace {
-            snarl_state.deselect_all_nodes();
+            snarl_state.deselect_all();
         }
         snarl_state.start_rect_selection(pos, select_mode);
     }
@@ -1068,7 +1087,7 @@ where
     let background_double_clicked = snarl_resp.double_clicked();
 
     if background_clicked && select_mode == SelectionMode::Replace {
-        snarl_state.deselect_all_nodes();
+        snarl_state.deselect_all();
     }
 
     let wire_frame_size = style.get_wire_frame_size(ui.style());
@@ -1088,7 +1107,7 @@ where
     let draw_order = snarl_state.update_draw_order(snarl);
     let mut drag_released = false;
 
-    let mut nodes_bb = Rect::NOTHING;
+    let mut nodes_bb = sections_response.bb;
     let mut node_rects = Vec::new();
 
     for node_idx in draw_order {
@@ -1221,10 +1240,33 @@ where
             if select { Some(id) } else { None }
         });
 
+        let select_sections = sections_response
+            .rects
+            .into_iter()
+            .filter_map(|(id, rect)| {
+                let select = if style.get_select_rect_contained() {
+                    select_rect.contains_rect(rect)
+                } else {
+                    select_rect.intersects(rect)
+                };
+
+                if select { Some(id) } else { None }
+            });
+
         match mode {
-            SelectionMode::Replace => snarl_state.select_many_nodes(true, select_nodes),
-            SelectionMode::Add => snarl_state.select_many_nodes(false, select_nodes),
-            SelectionMode::Remove => snarl_state.deselect_many_nodes(select_nodes),
+            SelectionMode::Replace => {
+                snarl_state.deselect_all();
+                snarl_state.select_many_nodes(false, select_nodes);
+                snarl_state.select_many_sections(false, select_sections);
+            }
+            SelectionMode::Add => {
+                snarl_state.select_many_nodes(false, select_nodes);
+                snarl_state.select_many_sections(false, select_sections);
+            }
+            SelectionMode::Remove => {
+                snarl_state.deselect_many_nodes(select_nodes);
+                snarl_state.deselect_many_sections(select_sections);
+            }
             SelectionMode::None => {}
         }
     }
@@ -1410,15 +1452,448 @@ where
                 let node = &mut snarl.nodes[node.0];
                 node.pos += delta;
             }
+            for section in snarl_state.selected_sections() {
+                if let Some(section) = snarl.get_section_mut(*section) {
+                    section.rect = section.rect.translate(delta);
+                }
+            }
         } else {
             let node = &mut snarl.nodes[node.0];
             node.pos += delta;
         }
     }
 
+    if let Some((section, delta)) = sections_response.moved
+        && snarl.get_section(section).is_some()
+    {
+        ui.ctx().request_repaint();
+        if snarl_state.selected_sections().contains(&section) {
+            for section in snarl_state.selected_sections() {
+                if let Some(section) = snarl.get_section_mut(*section) {
+                    section.rect = section.rect.translate(delta);
+                }
+            }
+            for node in snarl_state.selected_nodes() {
+                let node = &mut snarl.nodes[node.0];
+                node.pos += delta;
+            }
+        } else if let Some(section) = snarl.get_section_mut(section) {
+            section.rect = section.rect.translate(delta);
+        }
+    }
+
     snarl_state.store(snarl, ui.ctx());
 
     snarl_resp
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+fn draw_sections<T>(
+    snarl: &mut Snarl<T>,
+    ui: &mut Ui,
+    style: &SnarlStyle,
+    snarl_state: &mut SnarlState,
+    snarl_id: Id,
+    modifiers: Modifiers,
+    handle_size: f32,
+) -> SectionsResponse {
+    let section_ids = snarl.section_ids().collect::<Vec<_>>();
+
+    let mut response = SectionsResponse {
+        rects: Vec::new(),
+        moved: None,
+        bb: Rect::NOTHING,
+    };
+
+    for section_id in section_ids {
+        let Some(section) = snarl.get_section(section_id) else {
+            continue;
+        };
+
+        let rect = section.rect;
+        let color = section.color;
+        let title_rect = section_title_rect(ui, section);
+        let title_id = snarl_id.with(("snarl-section-title", section_id));
+        let editing = ui.memory(|memory| memory.has_focus(title_id));
+
+        let border_color = section_color_with_alpha(color, 200);
+        let title_fill = section_color_with_alpha(color, 220);
+        let text_color = section_text_color(color);
+        let selected = snarl_state.selected_sections().contains(&section_id);
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(4),
+            color,
+            Stroke::new(1.0, border_color),
+            StrokeKind::Inside,
+        );
+
+        if selected {
+            let select_style = style.get_select_style(ui.style());
+            let select_rect = rect.union(title_rect) + select_style.margin;
+
+            ui.painter().rect(
+                select_rect,
+                select_style.rounding,
+                select_style.fill,
+                select_style.stroke,
+                StrokeKind::Inside,
+            );
+        }
+
+        ui.painter()
+            .rect_filled(title_rect, CornerRadius::same(3), title_fill);
+
+        if !editing {
+            ui.painter().text(
+                title_rect.left_center() + vec2(SECTION_TITLE_PADDING_X, 0.0),
+                Align2::LEFT_CENTER,
+                section.title.as_str(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                text_color,
+            );
+        }
+
+        for corner in [
+            rect.left_top(),
+            rect.right_top(),
+            rect.left_bottom(),
+            rect.right_bottom(),
+        ] {
+            ui.painter().circle_filled(corner, 2.5, border_color);
+        }
+
+        let body_id = snarl_id.with(("snarl-section", section_id));
+        let body_response = ui.interact(rect, body_id, Sense::click_and_drag());
+        let body_cursor = if body_response.dragged() {
+            CursorIcon::Grabbing
+        } else {
+            CursorIcon::Grab
+        };
+        let body_response = body_response.on_hover_cursor(body_cursor);
+
+        handle_section_interaction(
+            &body_response,
+            section_id,
+            modifiers,
+            snarl_state,
+            &mut response.moved,
+        );
+
+        if show_section_context_menu(&body_response, section_id, title_id, snarl, ui) {
+            continue;
+        }
+
+        for edge in SectionResizeEdge::ALL {
+            let handle_response = ui.interact(
+                edge.hit_rect(rect, handle_size),
+                body_id.with(edge),
+                Sense::drag(),
+            );
+            let handle_response = handle_response.on_hover_cursor(edge.cursor());
+
+            if handle_response.dragged_by(PointerButton::Primary)
+                && let Some(section) = snarl.get_section_mut(section_id)
+            {
+                edge.apply(&mut section.rect, handle_response.drag_delta());
+            }
+        }
+
+        if editing {
+            if let Some(section) = snarl.get_section_mut(section_id) {
+                let text_response = ui.put(
+                    title_rect,
+                    TextEdit::singleline(&mut section.title)
+                        .id(title_id)
+                        .desired_width(title_rect.width())
+                        .margin(vec2(SECTION_TITLE_PADDING_X, 1.0)),
+                );
+
+                let original_id = title_id.with("original");
+                if ui.input(|input| input.key_pressed(Key::Escape)) {
+                    if let Some(original) =
+                        ui.ctx().data(|data| data.get_temp::<String>(original_id))
+                        && let Some(section) = snarl.get_section_mut(section_id)
+                    {
+                        section.title = original;
+                    }
+                    ui.memory_mut(|memory| memory.surrender_focus(title_id));
+                    ui.ctx().data_mut(|data| data.remove::<String>(original_id));
+                } else if text_response.lost_focus()
+                    || (text_response.has_focus()
+                        && ui.input(|input| input.key_pressed(Key::Enter)))
+                {
+                    text_response.surrender_focus();
+                    ui.ctx().data_mut(|data| data.remove::<String>(original_id));
+                }
+            }
+        } else {
+            let title_response = ui.interact(title_rect, title_id, Sense::click_and_drag());
+            let title_cursor = if title_response.dragged() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            };
+            let title_response = title_response.on_hover_cursor(title_cursor);
+
+            handle_section_interaction(
+                &title_response,
+                section_id,
+                modifiers,
+                snarl_state,
+                &mut response.moved,
+            );
+
+            if title_response.double_clicked_by(PointerButton::Primary) {
+                start_section_title_edit(ui, snarl, section_id, title_id);
+            } else if show_section_context_menu(&title_response, section_id, title_id, snarl, ui) {
+                continue;
+            }
+        }
+
+        if snarl.get_section(section_id).is_some() {
+            let section_rect = rect.union(title_rect);
+            response.rects.push((section_id, section_rect));
+            response.bb = response.bb.union(section_rect);
+        }
+    }
+
+    response
+}
+
+struct SectionsResponse {
+    rects: Vec<(SectionId, Rect)>,
+    moved: Option<(SectionId, Vec2)>,
+    bb: Rect,
+}
+
+fn section_title_rect(ui: &Ui, section: &Section) -> Rect {
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(section.title.clone(), font_id, Color32::WHITE)
+        .size()
+        .x;
+    let width = (text_width + SECTION_TITLE_PADDING_X * 2.0).max(SECTION_TITLE_MIN_WIDTH);
+
+    Rect::from_min_size(
+        pos2(
+            section.rect.left(),
+            section.rect.top() - SECTION_TITLE_HEIGHT - SECTION_TITLE_GAP,
+        ),
+        vec2(width, SECTION_TITLE_HEIGHT),
+    )
+}
+
+fn section_color_with_alpha(color: Color32, alpha: u8) -> Color32 {
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+fn section_text_color(color: Color32) -> Color32 {
+    let [r, g, b, _] = color.to_srgba_unmultiplied();
+    let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+
+    if luma > 140.0 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn handle_section_interaction(
+    response: &egui::Response,
+    section: SectionId,
+    modifiers: Modifiers,
+    snarl_state: &mut SnarlState,
+    moved: &mut Option<(SectionId, Vec2)>,
+) {
+    if response.clicked_by(PointerButton::Primary)
+        || response.drag_started_by(PointerButton::Primary)
+    {
+        match (modifiers.shift, modifiers.command) {
+            // Unsupported combination: adding and removing at the same time.
+            (true, true) => {}
+            (true, false) => snarl_state.select_one_section(false, section),
+            (false, true) => snarl_state.deselect_one_section(section),
+            (false, false) => {
+                // Plain dragging must not change the selection. Only a
+                // completed click replaces the selection with this section.
+                if response.clicked_by(PointerButton::Primary) {
+                    snarl_state.select_one_section(true, section);
+                }
+            }
+        }
+    }
+
+    if !modifiers.shift && !modifiers.command && response.dragged_by(PointerButton::Primary) {
+        *moved = Some((section, response.drag_delta()));
+    }
+}
+
+fn start_section_title_edit<T>(ui: &Ui, snarl: &Snarl<T>, section: SectionId, title_id: Id) {
+    if let Some(section) = snarl.get_section(section) {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(title_id.with("original"), section.title.clone());
+        });
+        ui.memory_mut(|memory| memory.request_focus(title_id));
+    }
+}
+
+fn show_section_context_menu<T>(
+    response: &egui::Response,
+    section_id: SectionId,
+    title_id: Id,
+    snarl: &mut Snarl<T>,
+    ui: &Ui,
+) -> bool {
+    let mut rename = false;
+    let mut delete = false;
+
+    response.context_menu(|ui| {
+        if ui.button("Rename").clicked() {
+            rename = true;
+            ui.close_kind(UiKind::Menu);
+        }
+
+        if let Some(section) = snarl.get_section_mut(section_id) {
+            ui.horizontal(|ui| {
+                ui.label("Color");
+                ui.color_edit_button_srgba(&mut section.color);
+            });
+        }
+
+        if ui.button("Delete section").clicked() {
+            delete = true;
+            ui.close_kind(UiKind::Menu);
+        }
+    });
+
+    if rename {
+        start_section_title_edit(ui, snarl, section_id, title_id);
+    }
+
+    if delete {
+        snarl.remove_section(section_id);
+        ui.ctx()
+            .data_mut(|data| data.remove::<String>(title_id.with("original")));
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SectionResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl SectionResizeEdge {
+    /// Edges first, corners last, so corners take interaction priority.
+    const ALL: [Self; 8] = [
+        Self::Left,
+        Self::Right,
+        Self::Top,
+        Self::Bottom,
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    fn hit_rect(self, rect: Rect, handle: f32) -> Rect {
+        let handle = handle
+            .max(1.0)
+            .min(rect.width() * 0.25)
+            .min(rect.height() * 0.25);
+        let inner_left = rect.left() + handle;
+        let inner_right = rect.right() - handle;
+        let inner_top = rect.top() + handle;
+        let inner_bottom = rect.bottom() - handle;
+
+        match self {
+            Self::Left => Rect::from_min_max(
+                pos2(rect.left() - handle, inner_top),
+                pos2(rect.left() + handle, inner_bottom),
+            ),
+            Self::Right => Rect::from_min_max(
+                pos2(rect.right() - handle, inner_top),
+                pos2(rect.right() + handle, inner_bottom),
+            ),
+            Self::Top => Rect::from_min_max(
+                pos2(inner_left, rect.top() - handle),
+                pos2(inner_right, rect.top() + handle),
+            ),
+            Self::Bottom => Rect::from_min_max(
+                pos2(inner_left, rect.bottom() - handle),
+                pos2(inner_right, rect.bottom() + handle),
+            ),
+            Self::TopLeft => Rect::from_center_size(rect.left_top(), Vec2::splat(handle * 2.0)),
+            Self::TopRight => Rect::from_center_size(rect.right_top(), Vec2::splat(handle * 2.0)),
+            Self::BottomLeft => {
+                Rect::from_center_size(rect.left_bottom(), Vec2::splat(handle * 2.0))
+            }
+            Self::BottomRight => {
+                Rect::from_center_size(rect.right_bottom(), Vec2::splat(handle * 2.0))
+            }
+        }
+    }
+
+    const fn cursor(self) -> CursorIcon {
+        match self {
+            Self::Left | Self::Right => CursorIcon::ResizeHorizontal,
+            Self::Top | Self::Bottom => CursorIcon::ResizeVertical,
+            Self::TopLeft | Self::BottomRight => CursorIcon::ResizeNwSe,
+            Self::TopRight | Self::BottomLeft => CursorIcon::ResizeNeSw,
+        }
+    }
+
+    fn apply(self, rect: &mut Rect, delta: Vec2) {
+        let mut min = rect.min;
+        let mut max = rect.max;
+
+        match self {
+            Self::Left => {
+                min.x = (min.x + delta.x).min(max.x - SECTION_MIN_SIZE.x);
+            }
+            Self::Right => {
+                max.x = (max.x + delta.x).max(min.x + SECTION_MIN_SIZE.x);
+            }
+            Self::Top => {
+                min.y = (min.y + delta.y).min(max.y - SECTION_MIN_SIZE.y);
+            }
+            Self::Bottom => {
+                max.y = (max.y + delta.y).max(min.y + SECTION_MIN_SIZE.y);
+            }
+            Self::TopLeft => {
+                min.x = (min.x + delta.x).min(max.x - SECTION_MIN_SIZE.x);
+                min.y = (min.y + delta.y).min(max.y - SECTION_MIN_SIZE.y);
+            }
+            Self::TopRight => {
+                max.x = (max.x + delta.x).max(min.x + SECTION_MIN_SIZE.x);
+                min.y = (min.y + delta.y).min(max.y - SECTION_MIN_SIZE.y);
+            }
+            Self::BottomLeft => {
+                min.x = (min.x + delta.x).min(max.x - SECTION_MIN_SIZE.x);
+                max.y = (max.y + delta.y).max(min.y + SECTION_MIN_SIZE.y);
+            }
+            Self::BottomRight => {
+                max.x = (max.x + delta.x).max(min.x + SECTION_MIN_SIZE.x);
+                max.y = (max.y + delta.y).max(min.y + SECTION_MIN_SIZE.y);
+            }
+        }
+
+        *rect = Rect::from_min_max(min, max);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

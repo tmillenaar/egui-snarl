@@ -6,7 +6,7 @@ use egui::{
 };
 use smallvec::{SmallVec, ToSmallVec, smallvec};
 
-use crate::{InPinId, NodeId, OutPinId, Snarl};
+use crate::{InPinId, NodeId, OutPinId, SectionId, Snarl};
 
 use super::{SnarlWidget, transform_matching_points};
 
@@ -200,6 +200,9 @@ pub struct SnarlState {
 
     /// List of currently selected nodes.
     selected_nodes: SmallVec<[NodeId; 8]>,
+
+    /// List of currently selected sections.
+    selected_sections: SmallVec<[SectionId; 8]>,
 }
 
 #[derive(Clone, Default)]
@@ -225,6 +228,26 @@ impl DrawOrder {
 struct SelectedNodes(SmallVec<[NodeId; 8]>);
 
 impl SelectedNodes {
+    fn save(self, cx: &Context, id: Id) {
+        cx.data_mut(|d| {
+            if self.0.is_empty() {
+                d.remove_temp::<Self>(id);
+            } else {
+                d.get_temp_mut_or_default::<Self>(id).clone_from(&self);
+                d.insert_temp::<Self>(id, self);
+            }
+        });
+    }
+
+    fn load(cx: &Context, id: Id) -> Self {
+        cx.data(|d| d.get_temp::<Self>(id)).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Default)]
+struct SelectedSections(SmallVec<[SectionId; 8]>);
+
+impl SelectedSections {
     fn save(self, cx: &Context, id: Id) {
         cx.data_mut(|d| {
             if self.0.is_empty() {
@@ -267,6 +290,15 @@ fn prune_selected_nodes<T>(selected_nodes: &mut SmallVec<[NodeId; 8]>, snarl: &S
     old_size != selected_nodes.len()
 }
 
+fn prune_selected_sections<T>(
+    selected_sections: &mut SmallVec<[SectionId; 8]>,
+    snarl: &Snarl<T>,
+) -> bool {
+    let old_size = selected_sections.len();
+    selected_sections.retain(|section| snarl.sections.contains(section.0));
+    old_size != selected_sections.len()
+}
+
 impl SnarlState {
     pub fn load<T>(
         cx: &Context,
@@ -282,7 +314,9 @@ impl SnarlState {
         };
 
         let mut selected_nodes = SelectedNodes::load(cx, id).0;
-        let dirty = prune_selected_nodes(&mut selected_nodes, snarl);
+        let mut selected_sections = SelectedSections::load(cx, id).0;
+        let dirty = prune_selected_nodes(&mut selected_nodes, snarl)
+            | prune_selected_sections(&mut selected_sections, snarl);
 
         let draw_order = DrawOrder::load(cx, id).0;
 
@@ -295,6 +329,7 @@ impl SnarlState {
             rect_selection: data.rect_selection,
             draw_order,
             selected_nodes,
+            selected_sections,
         }
     }
 
@@ -303,6 +338,10 @@ impl SnarlState {
 
         for (_, node) in &snarl.nodes {
             bb.extend_with(node.pos);
+        }
+
+        for (_, section) in &snarl.sections {
+            bb = bb.union(section.rect);
         }
 
         if bb.is_finite() {
@@ -327,12 +366,14 @@ impl SnarlState {
             draw_order: Vec::new(),
             rect_selection: None,
             selected_nodes: SmallVec::new(),
+            selected_sections: SmallVec::new(),
         }
     }
 
     #[inline(always)]
     pub fn store<T>(mut self, snarl: &Snarl<T>, cx: &Context) {
         self.dirty |= prune_selected_nodes(&mut self.selected_nodes, snarl);
+        self.dirty |= prune_selected_sections(&mut self.selected_sections, snarl);
 
         if self.dirty {
             let data = SnarlStateData {
@@ -345,6 +386,7 @@ impl SnarlState {
 
             DrawOrder(self.draw_order).save(cx, self.id);
             SelectedNodes(self.selected_nodes).save(cx, self.id);
+            SelectedSections(self.selected_sections).save(cx, self.id);
 
             cx.request_repaint();
         }
@@ -535,11 +577,11 @@ impl SnarlState {
 
     pub fn select_one_node(&mut self, reset: bool, node: NodeId) {
         if reset {
-            if self.selected_nodes[..] == [node] {
+            if self.selected_nodes[..] == [node] && self.selected_sections.is_empty() {
                 return;
             }
 
-            self.deselect_all_nodes();
+            self.deselect_all();
         } else if let Some(pos) = self.selected_nodes.iter().position(|n| *n == node) {
             if pos == self.selected_nodes.len() - 1 {
                 return;
@@ -552,7 +594,7 @@ impl SnarlState {
 
     pub fn select_many_nodes(&mut self, reset: bool, nodes: impl Iterator<Item = NodeId>) {
         if reset {
-            self.deselect_all_nodes();
+            self.deselect_all();
             self.selected_nodes.extend(nodes);
             self.dirty = true;
         } else {
@@ -579,6 +621,63 @@ impl SnarlState {
     pub fn deselect_all_nodes(&mut self) {
         self.dirty |= !self.selected_nodes.is_empty();
         self.selected_nodes.clear();
+    }
+
+    pub fn selected_sections(&self) -> &[SectionId] {
+        &self.selected_sections
+    }
+
+    pub fn select_one_section(&mut self, reset: bool, section: SectionId) {
+        if reset {
+            if self.selected_sections[..] == [section] && self.selected_nodes.is_empty() {
+                return;
+            }
+
+            self.deselect_all();
+        } else if let Some(pos) = self.selected_sections.iter().position(|s| *s == section) {
+            if pos == self.selected_sections.len() - 1 {
+                return;
+            }
+            self.selected_sections.remove(pos);
+        }
+        self.selected_sections.push(section);
+        self.dirty = true;
+    }
+
+    pub fn select_many_sections(&mut self, reset: bool, sections: impl Iterator<Item = SectionId>) {
+        if reset {
+            self.deselect_all();
+            self.selected_sections.extend(sections);
+            self.dirty = true;
+        } else {
+            sections.for_each(|section| self.select_one_section(false, section));
+        }
+    }
+
+    pub fn deselect_one_section(&mut self, section: SectionId) {
+        if let Some(pos) = self.selected_sections.iter().position(|s| *s == section) {
+            self.selected_sections.remove(pos);
+            self.dirty = true;
+        }
+    }
+
+    pub fn deselect_many_sections(&mut self, sections: impl Iterator<Item = SectionId>) {
+        for section in sections {
+            if let Some(pos) = self.selected_sections.iter().position(|s| *s == section) {
+                self.selected_sections.remove(pos);
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn deselect_all_sections(&mut self) {
+        self.dirty |= !self.selected_sections.is_empty();
+        self.selected_sections.clear();
+    }
+
+    pub fn deselect_all(&mut self) {
+        self.deselect_all_nodes();
+        self.deselect_all_sections();
     }
 
     pub const fn start_rect_selection(&mut self, pos: Pos2, mode: SelectionMode) {
@@ -640,6 +739,31 @@ impl SnarlWidget {
         ctx.data(|d| d.get_temp::<SelectedNodes>(snarl_id).unwrap_or_default().0)
             .into_vec()
     }
+
+    /// Returns list of sections selected in the UI for the `SnarlWidget` with same id.
+    ///
+    /// Use same `Ui` instance that was used in [`SnarlWidget::show`].
+    #[must_use]
+    #[inline]
+    pub fn get_selected_sections(self, ui: &Ui) -> Vec<SectionId> {
+        self.get_selected_sections_at(ui.id(), ui.ctx())
+    }
+
+    /// Returns list of sections selected in the UI for the `SnarlWidget` with same id.
+    ///
+    /// `ui_id` must be the Id of the `Ui` instance that was used in [`SnarlWidget::show`].
+    #[must_use]
+    #[inline]
+    pub fn get_selected_sections_at(self, ui_id: Id, ctx: &Context) -> Vec<SectionId> {
+        let snarl_id = self.get_id(ui_id);
+
+        ctx.data(|d| {
+            d.get_temp::<SelectedSections>(snarl_id)
+                .unwrap_or_default()
+                .0
+        })
+        .into_vec()
+    }
 }
 
 /// Returns nodes selected in the UI for the `SnarlWidget` with same ID.
@@ -650,5 +774,16 @@ impl SnarlWidget {
 #[inline]
 pub fn get_selected_nodes(id: Id, ctx: &Context) -> Vec<NodeId> {
     ctx.data(|d| d.get_temp::<SelectedNodes>(id).unwrap_or_default().0)
+        .into_vec()
+}
+
+/// Returns sections selected in the UI for the `SnarlWidget` with same ID.
+///
+/// Only works if [`SnarlWidget::id`] was used.
+/// For other cases construct [`SnarlWidget`] and use [`SnarlWidget::get_selected_sections`] or [`SnarlWidget::get_selected_sections_at`].
+#[must_use]
+#[inline]
+pub fn get_selected_sections(id: Id, ctx: &Context) -> Vec<SectionId> {
+    ctx.data(|d| d.get_temp::<SelectedSections>(id).unwrap_or_default().0)
         .into_vec()
 }
