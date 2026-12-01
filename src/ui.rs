@@ -1526,6 +1526,7 @@ where
 
         let border_color = section_color_with_alpha(color, 200);
         let title_fill = section_color_with_alpha(color, 220);
+        let section_fill = section_color_with_alpha(color, 80);
         let text_color = section_text_color(color);
         let selected = snarl_state.selected_sections().contains(&section_id);
         let interaction_rect = if selected {
@@ -1548,7 +1549,7 @@ where
         ui.painter().rect(
             rect,
             CornerRadius::same(4),
-            color,
+            section_fill,
             Stroke::new(1.0, border_color),
             StrokeKind::Inside,
         );

@@ -58,7 +58,7 @@ pub struct SectionId(pub usize);
 
 /// Default fill color for sections.
 pub const DEFAULT_SECTION_COLOR: egui::Color32 =
-    egui::Color32::from_rgba_unmultiplied_const(255, 214, 64, 40);
+    egui::Color32::from_rgba_unmultiplied_const(255, 214, 64, 255);
 
 /// Purely visual section drawn behind nodes.
 ///
