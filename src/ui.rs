@@ -930,6 +930,8 @@ const SECTION_TITLE_HEIGHT: f32 = 20.0;
 const SECTION_TITLE_INSET: f32 = 8.0;
 const SECTION_TITLE_PADDING_X: f32 = 8.0;
 const SECTION_TITLE_MIN_WIDTH: f32 = 64.0;
+const SECTION_COLOR_BUTTON_SIZE: Vec2 = vec2(24.0, 18.0);
+const SECTION_COLOR_BUTTON_GAP: f32 = 6.0;
 const SECTION_RESIZE_HANDLE_SIZE: f32 = 6.0;
 const SECTION_MIN_SIZE: Vec2 = vec2(80.0, 60.0);
 
@@ -1039,6 +1041,7 @@ where
 
     let sections_response = draw_sections(
         snarl,
+        viewer,
         &mut ui,
         &style,
         &mut snarl_state,
@@ -1489,15 +1492,19 @@ where
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
-fn draw_sections<T>(
+fn draw_sections<T, V>(
     snarl: &mut Snarl<T>,
+    viewer: &mut V,
     ui: &mut Ui,
     style: &SnarlStyle,
     snarl_state: &mut SnarlState,
     snarl_id: Id,
     modifiers: Modifiers,
     handle_size: f32,
-) -> SectionsResponse {
+) -> SectionsResponse
+where
+    V: SnarlViewer<T>,
+{
     let section_ids = snarl.section_ids().collect::<Vec<_>>();
 
     let mut response = SectionsResponse {
@@ -1614,6 +1621,21 @@ fn draw_sections<T>(
                         .margin(vec2(SECTION_TITLE_PADDING_X, 1.0)),
                 );
 
+                if ui
+                    .ctx()
+                    .data_mut(|data| data.remove_temp::<bool>(title_id.with("select-all")))
+                    .unwrap_or(false)
+                {
+                    let mut state = TextEdit::load_state(ui.ctx(), title_id).unwrap_or_default();
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(section.title.chars().count()),
+                        )));
+                    state.store(ui.ctx(), title_id);
+                }
+
                 let original_id = title_id.with("original");
                 if ui.input(|input| input.key_pressed(Key::Escape)) {
                     if let Some(original) =
@@ -1657,6 +1679,17 @@ fn draw_sections<T>(
         }
 
         if snarl.get_section(section_id).is_some() {
+            let color_rect = section_color_button_rect(rect);
+            let mut color_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(color_rect)
+                    .layout(Layout::left_to_right(Align::Center))
+                    .id_salt(("snarl-section-color", section_id)),
+            );
+            color_ui.spacing_mut().interact_size = SECTION_COLOR_BUTTON_SIZE;
+
+            viewer.show_section_color(section_id, &mut color_ui, snarl);
+
             response.rects.push((section_id, rect));
             response.bb = response.bb.union(rect);
         }
@@ -1678,7 +1711,8 @@ fn section_title_rect(ui: &Ui, section: &Section) -> Rect {
         .layout_no_wrap(section.title.clone(), font_id, Color32::WHITE)
         .size()
         .x;
-    let max_width = (section.rect.width() - SECTION_TITLE_INSET * 2.0).max(1.0);
+    let reserved = SECTION_COLOR_BUTTON_SIZE.x + SECTION_COLOR_BUTTON_GAP;
+    let max_width = (section.rect.width() - SECTION_TITLE_INSET * 2.0 - reserved).max(1.0);
     let width = (text_width + SECTION_TITLE_PADDING_X * 2.0)
         .max(SECTION_TITLE_MIN_WIDTH)
         .min(max_width);
@@ -1686,6 +1720,18 @@ fn section_title_rect(ui: &Ui, section: &Section) -> Rect {
     Rect::from_min_size(
         section.rect.min + vec2(SECTION_TITLE_INSET, SECTION_TITLE_INSET),
         vec2(width, SECTION_TITLE_HEIGHT),
+    )
+}
+
+fn section_color_button_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        pos2(
+            rect.right() - SECTION_TITLE_INSET - SECTION_COLOR_BUTTON_SIZE.x,
+            rect.top()
+                + SECTION_TITLE_INSET
+                + (SECTION_TITLE_HEIGHT - SECTION_COLOR_BUTTON_SIZE.y) * 0.5,
+        ),
+        SECTION_COLOR_BUTTON_SIZE,
     )
 }
 
@@ -1739,6 +1785,7 @@ fn start_section_title_edit<T>(ui: &Ui, snarl: &Snarl<T>, section: SectionId, ti
     if let Some(section) = snarl.get_section(section) {
         ui.ctx().data_mut(|data| {
             data.insert_temp(title_id.with("original"), section.title.clone());
+            data.insert_temp(title_id.with("select-all"), true);
         });
         ui.memory_mut(|memory| memory.request_focus(title_id));
     }

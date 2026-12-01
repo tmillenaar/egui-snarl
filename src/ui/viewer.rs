@@ -1,6 +1,6 @@
 use egui::{emath::TSTransform, Painter, Pos2, Rect, Style, Ui};
 
-use crate::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
+use crate::{InPin, InPinId, NodeId, OutPin, OutPinId, SectionId, Snarl};
 
 use super::{
     pin::{AnyPins, SnarlPin},
@@ -192,6 +192,19 @@ pub trait SnarlViewer<T> {
     #[inline]
     fn final_node_rect(&mut self, node: NodeId, rect: Rect, ui: &mut Ui, snarl: &mut Snarl<T>) {
         let _ = (node, rect, ui, snarl);
+    }
+
+    /// Renders the section color control in the top-right corner of a section.
+    ///
+    /// The default implementation shows a standard egui color button and edits
+    /// [`Section::color`](crate::Section::color).
+    ///
+    /// Override this to use a custom color picker.
+    #[inline]
+    fn show_section_color(&mut self, section: SectionId, ui: &mut Ui, snarl: &mut Snarl<T>) {
+        if let Some(section) = snarl.get_section_mut(section) {
+            ui.color_edit_button_srgba(&mut section.color);
+        }
     }
 
     /// Checks if node has something to show in on-hover popup.
