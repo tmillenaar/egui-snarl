@@ -207,6 +207,34 @@ pub trait SnarlViewer<T> {
         }
     }
 
+    /// Removes a node from the snarl.
+    ///
+    /// This is called when the user clicks the node's close button or presses
+    /// the Delete key while the node is selected.
+    ///
+    /// The default implementation removes the node and all connected wires with
+    /// [`Snarl::remove_node`].
+    ///
+    /// Override this to clean up node-owned resources.
+    #[inline]
+    fn remove_node(&mut self, node: NodeId, snarl: &mut Snarl<T>) {
+        snarl.remove_node(node);
+    }
+
+    /// Removes a section from the snarl.
+    ///
+    /// This is called when the user clicks the section's close button or
+    /// presses the Delete key while the section is selected.
+    ///
+    /// The default implementation removes the section with
+    /// [`Snarl::remove_section`].
+    ///
+    /// Override this to clean up section-owned resources.
+    #[inline]
+    fn remove_section(&mut self, section: SectionId, snarl: &mut Snarl<T>) {
+        snarl.remove_section(section);
+    }
+
     /// Checks if node has something to show in on-hover popup.
     #[inline]
     fn has_on_hover_popup(&mut self, node: &T) -> bool {
