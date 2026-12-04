@@ -53,7 +53,7 @@ impl NodeState {
     }
 
     pub fn clear(self, cx: &Context) {
-        cx.data_mut(|d| d.remove::<Self>(self.id));
+        cx.data_mut(|d| d.remove::<NodeData>(self.id));
     }
 
     pub fn store(self, cx: &Context) {

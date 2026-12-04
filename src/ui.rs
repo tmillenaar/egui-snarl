@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, DragPanButtons, Frame, Id, Key, LayerId,
     Layout, Margin, Modifiers, PointerButton, Pos2, Rect, Scene, Sense, Shape, Stroke, StrokeKind,
-    Style, TextEdit, Ui, UiBuilder, UiKind, UiStackInfo, Vec2,
+    Style, TextEdit, Ui, UiBuilder, UiKind, UiStackInfo, Vec2, WidgetInfo, WidgetType,
     collapsing_header::paint_default_icon,
     emath::{GuiRounding, TSTransform},
     epaint::Shadow,
@@ -385,6 +385,32 @@ pub struct SnarlStyle {
     )]
     pub collapsible: Option<bool>,
 
+    /// Whether nodes can be closed.
+    /// If true, headers will have a close button.
+    /// Defaults to true.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Option::is_none", default)
+    )]
+    pub closable: Option<bool>,
+
+    /// Whether sections can be closed.
+    /// If true, section title bars will have a close button.
+    /// Defaults to true.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Option::is_none", default)
+    )]
+    pub section_closable: Option<bool>,
+
+    /// Whether selected nodes and sections can be removed with the Delete key.
+    /// Defaults to true.
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Option::is_none", default)
+    )]
+    pub delete_selected: Option<bool>,
+
     /// Size of pins.
     #[cfg_attr(feature = "egui-probe", egui_probe(range = 0.0..))]
     #[cfg_attr(
@@ -633,6 +659,18 @@ impl SnarlStyle {
         self.collapsible.unwrap_or(true)
     }
 
+    fn get_closable(&self) -> bool {
+        self.closable.unwrap_or(true)
+    }
+
+    fn get_section_closable(&self) -> bool {
+        self.section_closable.unwrap_or(true)
+    }
+
+    fn get_delete_selected(&self) -> bool {
+        self.delete_selected.unwrap_or(true)
+    }
+
     fn get_bg_frame(&self, style: &Style) -> Frame {
         self.bg_frame.unwrap_or_else(|| Frame::canvas(style))
     }
@@ -767,6 +805,9 @@ impl SnarlStyle {
             wire_layer: None,
             header_drag_space: None,
             collapsible: None,
+            closable: None,
+            section_closable: None,
+            delete_selected: None,
 
             bg_frame: None,
             bg_pattern: None,
@@ -932,8 +973,27 @@ const SECTION_TITLE_PADDING_X: f32 = 8.0;
 const SECTION_TITLE_MIN_WIDTH: f32 = 64.0;
 const SECTION_COLOR_BUTTON_SIZE: Vec2 = vec2(24.0, 18.0);
 const SECTION_COLOR_BUTTON_GAP: f32 = 6.0;
+const SECTION_CLOSE_BUTTON_SIZE: Vec2 = vec2(18.0, 18.0);
 const SECTION_RESIZE_HANDLE_SIZE: f32 = 6.0;
 const SECTION_MIN_SIZE: Vec2 = vec2(80.0, 60.0);
+
+fn close_button(ui: &mut Ui, id: Id, rect: Rect) -> egui::Response {
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Close"));
+
+    ui.expand_to_include_rect(response.rect);
+
+    let visuals = ui.style().interact(&response);
+    let rect = rect.shrink(2.0).expand(visuals.expansion);
+    let stroke = visuals.fg_stroke;
+
+    ui.painter()
+        .line_segment([rect.left_top(), rect.right_bottom()], stroke);
+    ui.painter()
+        .line_segment([rect.right_top(), rect.left_bottom()], stroke);
+
+    response
+}
 
 #[inline(never)]
 fn show_snarl<T, V>(
@@ -1485,6 +1545,32 @@ where
         }
     }
 
+    if style.get_delete_selected()
+        && !ui.ctx().text_edit_focused()
+        && (!snarl_state.selected_nodes().is_empty() || !snarl_state.selected_sections().is_empty())
+        && ui.ctx().input_mut(|input| {
+            input.consume_key(Modifiers::NONE, Key::Delete)
+                || input.consume_key(Modifiers::NONE, Key::Backspace)
+        })
+    {
+        let nodes = snarl_state.selected_nodes().to_vec();
+        for node in nodes {
+            if snarl.nodes.contains(node.0) {
+                viewer.remove_node(node, snarl);
+            }
+        }
+
+        let sections = snarl_state.selected_sections().to_vec();
+        for section in sections {
+            if snarl.get_section(section).is_some() {
+                viewer.remove_section(section, snarl);
+            }
+        }
+
+        snarl_state.deselect_all();
+        ui.ctx().request_repaint();
+    }
+
     snarl_state.store(snarl, ui.ctx());
 
     snarl_resp
@@ -1520,7 +1606,8 @@ where
 
         let rect = section.rect;
         let color = section.color;
-        let title_rect = section_title_rect(ui, section);
+        let closable = style.get_section_closable();
+        let title_rect = section_title_rect(ui, section, closable);
         let title_id = snarl_id.with(("snarl-section-title", section_id));
         let editing = ui.memory(|memory| memory.has_focus(title_id));
 
@@ -1680,7 +1767,7 @@ where
         }
 
         if snarl.get_section(section_id).is_some() {
-            let color_rect = section_color_button_rect(rect);
+            let color_rect = section_color_button_rect(rect, closable);
             let mut color_ui = ui.new_child(
                 UiBuilder::new()
                     .max_rect(color_rect)
@@ -1690,6 +1777,22 @@ where
             color_ui.spacing_mut().interact_size = SECTION_COLOR_BUTTON_SIZE;
 
             viewer.show_section_color(section_id, &mut color_ui, snarl);
+
+            if closable {
+                let close_rect = section_close_button_rect(rect);
+                let close_response = close_button(
+                    ui,
+                    snarl_id.with(("snarl-section-close", section_id)),
+                    close_rect,
+                );
+
+                if close_response.clicked() {
+                    viewer.remove_section(section_id, snarl);
+                    clear_section_title_edit_state(ui, title_id);
+                    ui.ctx().request_repaint();
+                    continue;
+                }
+            }
 
             response.rects.push((section_id, rect));
             response.bb = response.bb.union(rect);
@@ -1705,14 +1808,17 @@ struct SectionsResponse {
     bb: Rect,
 }
 
-fn section_title_rect(ui: &Ui, section: &Section) -> Rect {
+fn section_title_rect(ui: &Ui, section: &Section, closable: bool) -> Rect {
     let font_id = egui::TextStyle::Body.resolve(ui.style());
     let text_width = ui
         .painter()
         .layout_no_wrap(section.title.clone(), font_id, Color32::WHITE)
         .size()
         .x;
-    let reserved = SECTION_COLOR_BUTTON_SIZE.x + SECTION_COLOR_BUTTON_GAP;
+    let mut reserved = SECTION_COLOR_BUTTON_SIZE.x + SECTION_COLOR_BUTTON_GAP;
+    if closable {
+        reserved += SECTION_CLOSE_BUTTON_SIZE.x + SECTION_COLOR_BUTTON_GAP;
+    }
     let max_width = (section.rect.width() - SECTION_TITLE_INSET * 2.0 - reserved).max(1.0);
     let width = (text_width + SECTION_TITLE_PADDING_X * 2.0)
         .max(SECTION_TITLE_MIN_WIDTH)
@@ -1724,15 +1830,33 @@ fn section_title_rect(ui: &Ui, section: &Section) -> Rect {
     )
 }
 
-fn section_color_button_rect(rect: Rect) -> Rect {
+fn section_color_button_rect(rect: Rect, closable: bool) -> Rect {
+    let right = if closable {
+        rect.right() - SECTION_TITLE_INSET - SECTION_CLOSE_BUTTON_SIZE.x - SECTION_COLOR_BUTTON_GAP
+    } else {
+        rect.right() - SECTION_TITLE_INSET
+    };
+
     Rect::from_min_size(
         pos2(
-            rect.right() - SECTION_TITLE_INSET - SECTION_COLOR_BUTTON_SIZE.x,
+            right - SECTION_COLOR_BUTTON_SIZE.x,
             rect.top()
                 + SECTION_TITLE_INSET
                 + (SECTION_TITLE_HEIGHT - SECTION_COLOR_BUTTON_SIZE.y) * 0.5,
         ),
         SECTION_COLOR_BUTTON_SIZE,
+    )
+}
+
+fn section_close_button_rect(rect: Rect) -> Rect {
+    Rect::from_min_size(
+        pos2(
+            rect.right() - SECTION_TITLE_INSET - SECTION_CLOSE_BUTTON_SIZE.x,
+            rect.top()
+                + SECTION_TITLE_INSET
+                + (SECTION_TITLE_HEIGHT - SECTION_CLOSE_BUTTON_SIZE.y) * 0.5,
+        ),
+        SECTION_CLOSE_BUTTON_SIZE,
     )
 }
 
@@ -1792,6 +1916,18 @@ fn start_section_title_edit<T>(ui: &Ui, snarl: &Snarl<T>, section: SectionId, ti
     }
 }
 
+fn clear_section_title_edit_state(ui: &Ui, title_id: Id) {
+    ui.memory_mut(|memory| {
+        if memory.has_focus(title_id) {
+            memory.surrender_focus(title_id);
+        }
+    });
+    ui.ctx().data_mut(|data| {
+        data.remove::<String>(title_id.with("original"));
+        data.remove::<bool>(title_id.with("select-all"));
+    });
+}
+
 fn show_section_context_menu<T>(
     response: &egui::Response,
     section_id: SectionId,
@@ -1827,8 +1963,7 @@ fn show_section_context_menu<T>(
 
     if delete {
         snarl.remove_section(section_id);
-        ui.ctx()
-            .data_mut(|data| data.remove::<String>(title_id.with("original")));
+        clear_section_title_edit_state(ui, title_id);
         true
     } else {
         false
@@ -2461,6 +2596,7 @@ where
     }
 
     let mut new_pins_size = Vec2::ZERO;
+    let mut close_clicked = false;
 
     let r = node_frame.show(node_ui, |ui| {
         if viewer.has_node_style(node, &inputs, &outputs, snarl) {
@@ -2976,6 +3112,21 @@ where
 
                 viewer.show_header(node, &inputs, &outputs, ui, snarl);
 
+                if style.get_closable() {
+                    let close_size = Vec2::splat(ui.spacing().icon_width);
+                    let spacing = ui.spacing().item_spacing.x;
+                    let remaining = ui.available_width();
+
+                    if remaining > close_size.x + spacing {
+                        ui.add_space(remaining - close_size.x);
+                    }
+
+                    let (_, close_rect) = ui.allocate_space(close_size);
+                    if close_button(ui, node_id.with("close"), close_rect).clicked() {
+                        close_clicked = true;
+                    }
+                }
+
                 header_rect = ui.min_rect();
             });
 
@@ -3002,6 +3153,13 @@ where
                 + new_pins_size.y,
         ));
     });
+
+    if close_clicked {
+        viewer.remove_node(node, snarl);
+        ui.ctx().request_repaint();
+        node_state.clear(ui.ctx());
+        return None;
+    }
 
     if !snarl.nodes.contains(node.0) {
         ui.ctx().request_repaint();
